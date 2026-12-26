@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { POLARIS_DIR } from "../paths.js";
+import { Notifier, osNotify, notificationsEnabled, type NotifyInput } from "../notify.js";
 import { processTable, findOwner, type Owner, type Proc } from "../claude-process.js";
 
 // Re-exported for tests
@@ -560,6 +561,54 @@ async function resolveProfile(account: string): Promise<{ profile: string; email
     }
   } catch { /* no config */ }
   return null;
+}
+
+// --- Desktop notifications ---
+// Surface-independent alerts (the desktop app shows no status line): server down,
+// a live session's events stuck, a login in use expired/expiring. State changes only.
+
+// Snapshot of what the notifier watches, for live (non-dormant) sessions only
+export async function collectNotifyInput(now = Date.now()): Promise<NotifyInput> {
+  const live = new Map<string, SessionMapping>();
+  for (const m of sessions.values()) {
+    if (m.project && !isDormant(m)) live.set(`${m.project}/${m.session}`, m);
+  }
+  const loginSeen = new Set<string>();
+  const logins: NotifyInput["logins"] = [];
+  for (const m of live.values()) {
+    const l = await accountLogin(m.profile);
+    if (!l.accountProfile || loginSeen.has(l.accountProfile)) continue;
+    loginSeen.add(l.accountProfile);
+    logins.push({
+      profile: l.accountProfile,
+      email: l.email ?? l.accountProfile,
+      expiresAt: l.accountExpiresAt,
+      local: /localhost|127\.0\.0\.1/.test(l.accountServer ?? ""),
+    });
+  }
+  return {
+    now,
+    serverDownSince: upstreamDownSince,
+    sessions: [...live.entries()].map(([key, m]) => {
+      const d = outboxDrift(m.project, m.session);
+      return { key, driftSec: d?.driftSec ?? null, queued: d?.queued ?? 0 };
+    }),
+    logins,
+  };
+}
+
+const NOTIFY_INTERVAL_MS = 30_000;
+
+function startNotifications(): void {
+  const notifier = new Notifier(osNotify);
+  const timer = setInterval(async () => {
+    try {
+      const cfg = JSON.parse(await readFile(join(POLARIS_DIR, "config.json"), "utf-8").catch(() => "null"));
+      if (!notificationsEnabled(cfg)) return;
+      notifier.evaluate(await collectNotifyInput());
+    } catch { /* best-effort */ }
+  }, NOTIFY_INTERVAL_MS);
+  (timer as unknown as { unref?: () => void }).unref?.();
 }
 
 // --- Scheduled reconciliation ---
@@ -2048,6 +2097,8 @@ if (import.meta.main) {
   await scanOutbox();
   // First reconciliation pass 5–15 min after start (lets the outbox drain first)
   scheduleReconcile(10 * 60_000);
+  // Desktop alerts for outages / stuck sync / expiring logins (main daemon only)
+  startNotifications();
   const { server } = startDaemon();
   console.error(`Polaris daemon listening on http://127.0.0.1:${server.port}`);
   console.error(`  API endpoint: ${getServiceUrl()}`);
