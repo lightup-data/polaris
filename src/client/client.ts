@@ -12,6 +12,7 @@ import { POLARIS_DIR } from "../paths.js";
 import { formatStatus, type DaemonSessionStatus } from "../status-format.js";
 import { processTable, findOwner, watchOwner } from "../claude-process.js";
 import { DaemonClient, daemonFetch } from "../core/daemon-client.js";
+import { polarisCommand, STANDALONE, BUILD_VERSION } from "../runtime.js";
 
 // --- Configuration ---
 
@@ -680,12 +681,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   if (name === "polaris_stop" || name === "polaris_start") {
     // Same logic as the CLI, from this installed version of the package
     const cmd = name === "polaris_stop" ? "stop" : "start";
-    const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "..", "cli", "cli.ts"), cmd], { stdout: "pipe", stderr: "pipe" });
+    const r = Bun.spawnSync(polarisCommand(cmd), { stdout: "pipe", stderr: "pipe" });
     const out = `${r.stdout.toString()}${r.stderr.toString()}`.trim();
     return { content: [{ type: "text", text: out || `polaris ${cmd} exited with code ${r.exitCode}` }] };
   }
 
   if (name === "polaris_update") {
+    // The standalone executable isn't an npm install: it's updated by replacing the binary
+    if (STANDALONE) {
+      return { content: [{ type: "text", text: `This is the standalone Polaris executable (v${BUILD_VERSION}); it can't update itself. Install the latest release, then restart Claude Code.` }] };
+    }
     const installedPkgPath = `${POLARIS_DIR}/mcp/node_modules/@lightupai/polaris/package.json`;
     let currentVersion = "";
     try {
