@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { POLARIS_DIR } from "../paths.js";
+import { formatStatus, type DaemonSessionStatus } from "../status-format.js";
 import { processTable, findOwner, watchOwner } from "../claude-process.js";
 import { DaemonClient, daemonFetch } from "../core/daemon-client.js";
 
@@ -432,27 +433,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "polaris_status") {
     try {
-      const [statusRes, checkpointRes] = await Promise.all([
-        daemonGet(`/status/${CC_SESSION_ID}`),
-        daemonGet(`/checkpoint/${CC_SESSION_ID}`),
-      ]);
-      const body = (await statusRes.json()) as { connected: boolean; project?: string; session?: string; user?: string; account?: string; slackChannel?: string };
-      if (body.connected) {
-        const accountTag = body.account ? ` [${body.account}]` : "";
-        const slackTag = body.slackChannel ? ` #${body.slackChannel}` : "";
-        let text = `Connected: ${body.project}/${body.session} as ${body.user}${accountTag}${slackTag}`;
-        try {
-          const cp = await checkpointRes.json() as { hasCheckpoint: boolean; lastEventTimestamp?: string; pending?: number };
-          if (cp.hasCheckpoint && cp.lastEventTimestamp) {
-            const ts = new Date(cp.lastEventTimestamp).toISOString().slice(11, 19) + "Z";
-            text += `\nLast delivered: ${ts}, ${cp.pending ?? 0} pending`;
-          }
-        } catch { /* best-effort */ }
-        return { content: [{ type: "text", text }] };
+      const res = await daemonGet(`/status/${CC_SESSION_ID}`);
+      const body = (await res.json()) as DaemonSessionStatus & { error?: string };
+      if (!res.ok || typeof body.connected !== "boolean") {
+        return { content: [{ type: "text", text: body.error ?? `Polaris daemon returned HTTP ${res.status}.` }] };
       }
-      return { content: [{ type: "text", text: "Not connected to any Polaris session." }] };
+      return { content: [{ type: "text", text: formatStatus(body) }] };
     } catch {
-      return { content: [{ type: "text", text: "Polaris daemon not reachable." }] };
+      return { content: [{ type: "text", text: "Polaris daemon not reachable — start it with `polaris start` (or `polaris install`)." }] };
     }
   }
 
