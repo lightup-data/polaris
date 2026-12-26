@@ -7,3 +7,4 @@ node_modules/
 src/web/styles/output.css
 lighthouse-*.json
 .mcp.json
+dist/

@@ -42,3 +42,30 @@ jobs:
         run: PGPASSWORD=polaris psql -h localhost -U polaris -d polaris -c "CREATE DATABASE polaris_test OWNER polaris;"
 
       - run: bun test
+
+  # Self-contained `polaris` executables (no bun/node/jq needed on the user's
+  # machine). Uploaded as workflow artifacts only — not released, published or signed.
+  standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install
+
+      - name: Build darwin-arm64, darwin-x64, linux-x64
+        run: bun run build:standalone
+
+      - name: Smoke-test the linux binary
+        run: |
+          ./dist/polaris-linux-x64 version
+          echo '{"session_id":"ci"}' | POLARIS_DAEMON_PORT=9 ./dist/polaris-linux-x64 hook statusline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polaris-standalone
+          path: dist/polaris-*
+          if-no-files-found: error

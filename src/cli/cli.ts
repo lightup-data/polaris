@@ -27,9 +27,10 @@
 import { mkdir, writeFile, readFile, rm, copyFile, chmod, readdir } from "node:fs/promises";
 import { DaemonClient } from "../core/daemon-client.js";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { POLARIS_DIR } from "../paths.js";
+import { STANDALONE, daemonCommand, runningVersion } from "../runtime.js";
 
 const CONFIG_FILE = join(POLARIS_DIR, "config.json");
 const LEGACY_CREDENTIALS_FILE = join(POLARIS_DIR, "credentials.json");
@@ -162,14 +163,19 @@ async function installLaunchAgent(daemonSecret?: string): Promise<void> {
 
   await mkdir(binDir, { recursive: true });
   // Runner searches common bun locations so launchd's minimal PATH is not an issue
-  const runner = [
+  // (the standalone executable needs no bun: it runs its own `daemon` subcommand)
+  const runner = (STANDALONE ? [
+    "#!/bin/sh",
+    `# Polaris daemon — managed by launchd (${LAUNCH_AGENT_LABEL})`,
+    `exec "${process.execPath}" daemon`,
+  ] : [
     "#!/bin/sh",
     `# Polaris daemon — managed by launchd (${LAUNCH_AGENT_LABEL})`,
     `for BUNPATH in "$HOME/.bun/bin/bun" /opt/homebrew/bin/bun /usr/local/bin/bun; do`,
     `  [ -x "$BUNPATH" ] && break`,
     `done`,
     `exec "$BUNPATH" run "${daemonTsPath}"`,
-  ].join("\n") + "\n";
+  ]).join("\n") + "\n";
   await writeFile(runnerPath, runner);
   await chmod(runnerPath, 0o755);
 
@@ -229,7 +235,7 @@ async function installSystemdService(daemonSecret?: string): Promise<void> {
 
   // Warn when bun resolved to an npx cache directory — that path is volatile
   // and will break the service if the cache is pruned or the hash changes.
-  const isVolatile = resolvedBun.includes("/_npx/") || resolvedBun.includes("/npx_cache/");
+  const isVolatile = !STANDALONE && (resolvedBun.includes("/_npx/") || resolvedBun.includes("/npx_cache/"));
   if (isVolatile) {
     console.error(`  Warning: bun was found at a volatile npm cache path:`);
     console.error(`    ${resolvedBun}`);
@@ -247,8 +253,12 @@ async function installSystemdService(daemonSecret?: string): Promise<void> {
   // Runner tries the baked-in path first (fast path), then falls back to
   // common stable install locations, then npx as a last resort — so the
   // service survives a cache prune or bun reinstall without needing
-  // `polaris install` to be rerun.
-  const runner = [
+  // `polaris install` to be rerun. The standalone executable runs itself.
+  const runner = (STANDALONE ? [
+    "#!/bin/sh",
+    `# Polaris daemon — managed by systemd (${SYSTEMD_SERVICE_NAME}.service)`,
+    `exec "${process.execPath}" daemon`,
+  ] : [
     "#!/bin/sh",
     `# Polaris daemon — managed by systemd (${SYSTEMD_SERVICE_NAME}.service)`,
     `DAEMONTS="${daemonTsPath}"`,
@@ -257,7 +267,7 @@ async function installSystemdService(daemonSecret?: string): Promise<void> {
     `done`,
     `# npx fallback — slow but avoids exit-127 restart loops`,
     `exec npx --yes bun run "$DAEMONTS"`,
-  ].join("\n") + "\n";
+  ]).join("\n") + "\n";
   await writeFile(runnerPath, runner);
   await chmod(runnerPath, 0o755);
 
@@ -486,32 +496,39 @@ function resolveDaemonSecret(config: Config): string | undefined {
 // Stop transcript capture); PreToolUse/PostToolUse use the plain curl relay.
 // Hooks are copied to ~/.polaris/hooks/ — a stable path that survives package
 // upgrades/relocations — and re-copied on every install so they stay fresh.
+// The standalone executable is its own hooks (`polaris hook <name>`): nothing is
+// copied and no bun/jq/curl is needed.
 async function wireHooks(daemonSecret?: string): Promise<void> {
-  const srcHooksDir = join(import.meta.dir, "..", "..", "hooks");
-  const hooksDir = join(POLARIS_DIR, "hooks");
-  await mkdir(hooksDir, { recursive: true });
-  for (const file of ["capture.sh", "capture-prompt.ts", "capture-stop.ts", "statusline.sh"]) {
-    await copyFile(join(srcHooksDir, file), join(hooksDir, file));
-    if (file.endsWith(".sh")) await chmod(join(hooksDir, file), 0o755);
+  let capture: string, prompt: string, stop: string, statusLine: string;
+  if (STANDALONE) {
+    const bin = `"${process.execPath}" hook`;
+    [capture, prompt, stop, statusLine] = [`${bin} capture`, `${bin} prompt`, `${bin} stop`, `${bin} statusline`];
+  } else {
+    const srcHooksDir = join(import.meta.dir, "..", "..", "hooks");
+    const hooksDir = join(POLARIS_DIR, "hooks");
+    await mkdir(hooksDir, { recursive: true });
+    for (const file of ["capture.sh", "capture-prompt.ts", "capture-stop.ts", "statusline.sh"]) {
+      await copyFile(join(srcHooksDir, file), join(hooksDir, file));
+      if (file.endsWith(".sh")) await chmod(join(hooksDir, file), 0o755);
+    }
+    capture = `"${join(hooksDir, "capture.sh")}"`;
+    prompt = `npx bun "${join(hooksDir, "capture-prompt.ts")}"`;
+    stop = `npx bun "${join(hooksDir, "capture-stop.ts")}"`;
+    statusLine = `"${join(hooksDir, "statusline.sh")}"`;
   }
-
-  const captureShPath = join(hooksDir, "capture.sh");
-  const capturePromptPath = join(hooksDir, "capture-prompt.ts");
-  const captureStopPath = join(hooksDir, "capture-stop.ts");
-  const statusLinePath = join(hooksDir, "statusline.sh");
 
   // Pass the shared daemon secret to hook processes via the command env so
   // they can authenticate with the daemon (x-polaris-daemon-secret header).
   const env = daemonSecret ? `POLARIS_DAEMON_SECRET=${daemonSecret} ` : "";
   const hooksConfig = {
-    UserPromptSubmit: [{ hooks: [{ type: "command", command: `${env}npx bun "${capturePromptPath}"` }] }],
-    Stop: [{ hooks: [{ type: "command", command: `${env}npx bun "${captureStopPath}"` }] }],
-    PreToolUse: [{ hooks: [{ type: "command", command: `${env}"${captureShPath}"` }] }],
-    PostToolUse: [{ hooks: [{ type: "command", command: `${env}"${captureShPath}"` }] }],
+    UserPromptSubmit: [{ hooks: [{ type: "command", command: `${env}${prompt}` }] }],
+    Stop: [{ hooks: [{ type: "command", command: `${env}${stop}` }] }],
+    PreToolUse: [{ hooks: [{ type: "command", command: `${env}${capture}` }] }],
+    PostToolUse: [{ hooks: [{ type: "command", command: `${env}${capture}` }] }],
     // Lets the daemon release a session's cloud connection when Claude Code closes it
-    SessionEnd: [{ hooks: [{ type: "command", command: `${env}"${captureShPath}"` }] }],
+    SessionEnd: [{ hooks: [{ type: "command", command: `${env}${capture}` }] }],
     // Wakes a dormant session the moment Claude Code starts or resumes it
-    SessionStart: [{ hooks: [{ type: "command", command: `${env}"${captureShPath}"` }] }],
+    SessionStart: [{ hooks: [{ type: "command", command: `${env}${capture}` }] }],
   };
 
   const settingsPath = join(CLAUDE_DIR, "settings.json");
@@ -528,7 +545,7 @@ async function wireHooks(daemonSecret?: string): Promise<void> {
     },
     statusLine: {
       type: "command",
-      command: `${env}"${statusLinePath}"`,
+      command: `${env}${statusLine}`,
     },
   };
   await writeFile(settingsPath, JSON.stringify(mergedSettings, null, 2));
@@ -540,44 +557,49 @@ async function install(participantId?: string) {
   // Shared local secret for daemon auth (generated once, reused thereafter)
   const daemonSecret = await ensureDaemonSecret();
 
-  // Install package to ~/.polaris/mcp/ (user-local, no sudo needed, persistent)
+  // Install package to ~/.polaris/mcp/ (user-local, no sudo needed, persistent).
+  // The standalone executable is self-contained: it serves MCP itself (`polaris mcp`).
   const mcpDir = join(POLARIS_DIR, "mcp");
-  await mkdir(mcpDir, { recursive: true });
+  if (!STANDALONE) {
+    await mkdir(mcpDir, { recursive: true });
 
-  console.log("  Installing MCP server to ~/.polaris/mcp/...");
-  const npmInstall = Bun.spawnSync(
-    ["npm", "install", "--prefix", mcpDir, "@lightupai/polaris@latest"],
-    { stdout: "ignore", stderr: "pipe" }
-  );
-  if (npmInstall.exitCode !== 0) {
-    console.error("  Warning: MCP server install failed.");
-    console.error("  " + npmInstall.stderr.toString().trim());
+    console.log("  Installing MCP server to ~/.polaris/mcp/...");
+    const npmInstall = Bun.spawnSync(
+      ["npm", "install", "--prefix", mcpDir, "@lightupai/polaris@latest"],
+      { stdout: "ignore", stderr: "pipe" }
+    );
+    if (npmInstall.exitCode !== 0) {
+      console.error("  Warning: MCP server install failed.");
+      console.error("  " + npmInstall.stderr.toString().trim());
+    }
   }
 
   // The binary is at ~/.polaris/mcp/node_modules/.bin/polaris-mcp
-  const mcpBin = join(mcpDir, "node_modules", ".bin", "polaris-mcp");
+  const mcpCommand = STANDALONE ? [process.execPath, "mcp"] : [join(mcpDir, "node_modules", ".bin", "polaris-mcp")];
 
   // Register MCP server with Claude Code via `claude mcp add`
   // This writes to the correct config location that Claude Code reads
   // Remove first to avoid duplicates, then add with user scope
-  Bun.spawnSync(["claude", "mcp", "remove", "polaris", "-s", "user"], {
-    stdout: "ignore", stderr: "ignore",
-  });
-  const mcpAdd = Bun.spawnSync(
+  // (a missing `claude` CLI — e.g. desktop-app-only users — falls through to the manual hint)
+  const claudeCli = (argv: string[]) => {
+    try { return Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" }); }
+    catch (e) { return { exitCode: 127, stderr: Buffer.from((e as Error).message) }; }
+  };
+  claudeCli(["claude", "mcp", "remove", "polaris", "-s", "user"]);
+  const mcpAdd = claudeCli(
     [
       "claude", "mcp", "add", "polaris", "-s", "user",
       "-e", "POLARIS_DAEMON_URL=http://127.0.0.1:4322",
       "-e", `POLARIS_DAEMON_SECRET=${daemonSecret}`,
-      "--", mcpBin,
+      "--", ...mcpCommand,
     ],
-    { stdout: "pipe", stderr: "pipe" }
   );
   if (mcpAdd.exitCode === 0) {
     console.log("  ✓ MCP server registered with Claude Code");
   } else {
     console.error("  Warning: could not register MCP server with Claude Code.");
     console.error("  " + mcpAdd.stderr.toString().trim());
-    console.error(`  Run manually: claude mcp add -s user -e POLARIS_DAEMON_URL=http://127.0.0.1:4322 -e POLARIS_DAEMON_SECRET=${daemonSecret} polaris -- ${mcpBin}`);
+    console.error(`  Run manually: claude mcp add -s user -e POLARIS_DAEMON_URL=http://127.0.0.1:4322 -e POLARIS_DAEMON_SECRET=${daemonSecret} polaris -- ${mcpCommand.join(" ")}`);
   }
 
   // Hooks (copied to ~/.polaris/hooks/ with the daemon secret in their env)
@@ -657,7 +679,7 @@ The Polaris daemon runs locally and is managed automatically — do NOT manually
   // Add ~/.polaris/mcp/node_modules/.bin to PATH in shell rc files so
   // `polaris login` works without specifying the full path (especially on Linux
   // where npm global bin is often not in PATH).
-  await ensureInPath(join(mcpDir, "node_modules", ".bin"));
+  await ensureInPath(STANDALONE ? dirname(process.execPath) : join(mcpDir, "node_modules", ".bin"));
   console.log("  ✓ polaris added to PATH (open a new shell or run: source ~/.bashrc)");
 }
 
@@ -932,8 +954,7 @@ async function use(arg: string) {
   console.log("\n✓ Login complete!");
   // Replace daemon so new credentials are picked up immediately
   await killExistingDaemon();
-  const daemonPath = join(import.meta.dir, "..", "daemon", "daemon.ts");
-  Bun.spawn(["bun", "run", daemonPath], {
+  Bun.spawn(daemonCommand(), {
     stdout: "ignore",
     stderr: "ignore",
     env: { ...process.env },
@@ -1059,9 +1080,8 @@ async function killExistingDaemon(): Promise<void> {
 }
 
 async function daemon() {
-  const daemonPath = join(import.meta.dir, "..", "daemon", "daemon.ts");
   console.log("Starting Polaris daemon...");
-  const proc = Bun.spawn(["bun", "run", daemonPath], {
+  const proc = Bun.spawn(daemonCommand(), {
     stdout: "inherit",
     stderr: "inherit",
     env: {
@@ -1896,11 +1916,7 @@ function openUrl(url: string): void {
 }
 
 async function feedback(text?: string, label?: "bug" | "enhancement") {
-  let version = "";
-  try {
-    const pkgPath = join(import.meta.dir, "..", "..", "package.json");
-    ({ version } = JSON.parse(await readFile(pkgPath, "utf-8")) as { version: string });
-  } catch { /* non-fatal */ }
+  const version = runningVersion() ?? "";
 
   const params: Record<string, string> = {};
   if (text) {
@@ -1929,12 +1945,13 @@ async function checkForUpdate(): Promise<void> {
   try {
     // Prefer the MCP local install version (the authoritative copy that `polaris update`
     // manages). Fall back to the running binary's package.json for legacy global installs.
+    // The standalone executable only knows its own version.
     const mcpPkg = join(POLARIS_DIR, "mcp", "node_modules", "@lightupai", "polaris", "package.json");
-    const runningPkg = join(import.meta.dir, "..", "..", "package.json");
     let current = "";
-    for (const p of [mcpPkg, runningPkg]) {
-      try { ({ version: current } = JSON.parse(await readFile(p, "utf-8")) as { version: string }); break; } catch { /* try next */ }
+    if (!STANDALONE) {
+      try { ({ version: current } = JSON.parse(await readFile(mcpPkg, "utf-8")) as { version: string }); } catch { /* try next */ }
     }
+    current ||= runningVersion() ?? "";
     if (!current) return;
     const res = await fetch("https://registry.npmjs.org/@lightupai/polaris/latest", { signal: AbortSignal.timeout(3000) });
     if (!res.ok) return;
@@ -2052,6 +2069,11 @@ switch (command) {
 
   case "update": {
     console.log("Polaris — updating\n");
+    if (STANDALONE) {
+      console.log(`  This is the standalone Polaris executable (v${await cliVersion()}); it can't update itself.`);
+      console.log("  Install the latest release, then run `polaris install` from it.");
+      break;
+    }
     const mcpDir = join(POLARIS_DIR, "mcp");
 
     // Version of the running global binary
@@ -2306,11 +2328,7 @@ switch (command) {
 }
 
 async function cliVersion(): Promise<string> {
-  try {
-    return (JSON.parse(await readFile(join(import.meta.dir, "..", "..", "package.json"), "utf-8")) as { version: string }).version;
-  } catch {
-    return "unknown";
-  }
+  return runningVersion() ?? "unknown";
 }
 
 function printHelp(): void {

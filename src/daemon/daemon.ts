@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { POLARIS_DIR } from "../paths.js";
 import { Notifier, osNotify, notificationsEnabled, type NotifyInput } from "../notify.js";
 import { processTable, findOwner, type Owner, type Proc } from "../claude-process.js";
+import { polarisCommand } from "../runtime.js";
 
 // Re-exported for tests
 export { processTable, findOwner };
@@ -629,8 +630,7 @@ async function runReconcile(): Promise<void> {
   // Known outage: nothing can be checked; try again sooner than a full interval
   if (upstreamDownSince !== null) return scheduleReconcile(30 * 60_000);
   try {
-    const cli = join(import.meta.dir, "..", "cli", "cli.ts");
-    const proc = Bun.spawn([process.execPath, cli, "recover", "--reconcile"], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(polarisCommand("recover", "--reconcile"), { stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     const summary = `${out}${err}`.replace(/\r[^\n]*(?=\r)/g, "").trim();
     await ensureLogDir();
@@ -2083,8 +2083,8 @@ export function startDaemon(port = Number(process.env.POLARIS_DAEMON_PORT ?? 432
   };
 }
 
-// --- Run if executed directly ---
-if (import.meta.main) {
+// --- Run if executed directly (or via `polaris daemon` in the standalone binary) ---
+export async function runDaemon(): Promise<void> {
   // Load config before starting so getServiceUrl() has the active profile
   // (and getDaemonSecret() the configured daemonSecret)
   await loadConfig();
@@ -2106,3 +2106,5 @@ if (import.meta.main) {
     console.error("  Auth: x-polaris-daemon-secret required on all endpoints");
   }
 }
+
+if (import.meta.main) await runDaemon();
