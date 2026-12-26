@@ -641,9 +641,9 @@ Based on the arguments provided, do ONE of the following:
 1. Call \`polaris_disconnect\`
 2. Confirm disconnection
 
-**\`/polaris\`** (no arguments) — Show status:
+**\`/polaris\`** or **\`/polaris status\`** — Show status (connection, account, last event, sync, server, login — everything the status line shows; use this where no status line is displayed, e.g. the desktop app):
 1. Call \`polaris_status\`
-2. Display the current connection state
+2. Report its output verbatim
 
 ### Daemon
 
@@ -856,9 +856,9 @@ Based on the arguments provided, do ONE of the following:
 1. Call \`polaris_disconnect\`
 2. Confirm disconnection
 
-**\`/polaris\`** (no arguments) — Show status:
+**\`/polaris\`** or **\`/polaris status\`** — Show status (connection, account, last event, sync, server, login — everything the status line shows; use this where no status line is displayed, e.g. the desktop app):
 1. Call \`polaris_status\`
-2. Display the current connection state
+2. Report its output verbatim
 
 ### Arguments: $ARGUMENTS
 `;
