@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeAll, afterAll, beforeEach } from "bun:test";
-import { startDaemon, checkLiveness, findOwner, processTable, setProcessTableSource } from "../src/daemon/daemon";
+import { startDaemon, checkLiveness, findOwner, processTable, setProcessTableSource, collectNotifyInput } from "../src/daemon/daemon";
 import { writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -306,5 +306,17 @@ describe("daemon session liveness", () => {
     await rm(transcript);
     checkLiveness(tree(START));
     expect(await listed("cc-gone")).toBeUndefined();
+  });
+});
+
+describe("notification snapshot", () => {
+  test("covers live sessions only; a dormant (ended) session is not watched", async () => {
+    await post(daemonUrl, "/connect", { ccSessionId: "cc-nt", project: "pj", session: "nt1", user: "user:manu", create: true });
+    let snap = await collectNotifyInput();
+    expect(snap.sessions.map((s) => s.key)).toContain("pj/nt1");
+    expect(snap.sessions.find((s) => s.key === "pj/nt1")?.driftSec).toBeNull();
+    await post(daemonUrl, "/events", { session_id: "cc-nt", hook_event_name: "SessionEnd" });
+    snap = await collectNotifyInput();
+    expect(snap.sessions.map((s) => s.key)).not.toContain("pj/nt1");
   });
 });
