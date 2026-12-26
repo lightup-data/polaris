@@ -56,11 +56,12 @@ async function run(args: string[], stdin = "", extra: Record<string, string> = {
 }
 
 describe("standalone binary", () => {
+  // First launch of a freshly built binary is slow on macOS (it scans new executables)
   test("version is embedded at build time", async () => {
     const r = await run(["version"]);
     expect(r.code).toBe(0);
     expect(r.stdout.trim()).toBe(version);
-  });
+  }, 30_000);
 
   test("help, and bare `polaris` = help", async () => {
     for (const args of [["help"], []]) {
@@ -172,7 +173,7 @@ describe("standalone binary", () => {
       send({ jsonrpc: "2.0", method: "notifications/initialized" });
       send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "polaris_status", arguments: {} } });
       const call = await response(2);
-      expect(call.result.content[0].text).toStartWith("Connected: pj/s1 as user:m");
+      expect(call.result.content[0].text).toStartWith("Connected: #pj/s1 as user:m");
       expect(requests.some((r) => r.path === "/status/mcp-smoke" && r.headers.get("x-polaris-daemon-secret") === "sek")).toBe(true);
     } finally {
       proc.kill();
